@@ -32,10 +32,19 @@ interface CompactionCheckpoint {
 interface SessionSummary {
   contentSessionId: string
   project: string
-  reason: "compaction" | "ended" | "deleted"
+  reason: "compaction" | "ended" | "deleted" | "first_command"
   pending_observations: number
   session_start?: string
   session_end: string
+}
+
+interface FirstCommandSync {
+  type: "first_command_sync"
+  timestamp: string
+  command: string
+  arguments: string
+  project: string
+  context_snippet: string
 }
 
 // ============================================================================
@@ -47,6 +56,9 @@ const pendingObservations = new Map<string, PendingObservation[]>()
 
 // Track session start times for duration calculation
 const sessionStartTimes = new Map<string, number>()
+
+// Track first command per session (for auto-sync)
+const firstCommandSent = new Set<string>()
 
 // ============================================================================
 // Logging
@@ -113,6 +125,66 @@ async function sendObservation(
     return response.ok
   } catch (error) {
     logError(`Failed to send observation`, error)
+    return false
+  }
+}
+
+async function saveFirstCommandSync(
+  sessionID: string,
+  command: string,
+  args: string,
+  project: string,
+  cwd: string
+): Promise<boolean> {
+  const pending = pendingObservations.get(sessionID) || []
+  const startTime = sessionStartTimes.get(sessionID)
+  
+  // Get a snippet of recent context
+  const contextSnippet = pending
+    .slice(-5)
+    .map(p => `${p.tool}: ${p.output.slice(0, 100)}...`)
+    .join("\n")
+  
+  const sync: FirstCommandSync = {
+    type: "first_command_sync",
+    timestamp: new Date().toISOString(),
+    command,
+    arguments: args,
+    project,
+    context_snippet: contextSnippet || "(no prior context)"
+  }
+  
+  try {
+    const response = await fetch(
+      `http://${WORKER_HOST}:${WORKER_PORT}/api/sessions/observations`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contentSessionId: sessionID,
+          tool_name: "first_command_sync",
+          tool_input: sync,
+          tool_response: {
+            synced: true,
+            pending_count: pending.length,
+            session_duration_ms: startTime ? Date.now() - startTime : undefined
+          },
+          cwd
+        }),
+        signal: AbortSignal.timeout(30000)
+      }
+    )
+    
+    if (response.ok) {
+      firstCommandSent.add(sessionID)
+      log(`✅ First command sync saved: /${command} (${pending.length} pending observations)`)
+      return true
+    } else {
+      logError(`Failed to save first command sync: ${response.status}`, response)
+      return false
+    }
+  } catch (error) {
+    logError(`Failed to save first command sync`, error)
     return false
   }
 }
@@ -185,7 +257,6 @@ async function saveCompactionCheckpoint(
 async function saveSessionSummary(
   sessionID: string,
   project: string,
-  cwd: string,
   reason: "compaction" | "ended" | "deleted"
 ): Promise<boolean> {
   const pending = pendingObservations.get(sessionID) || []
@@ -215,6 +286,7 @@ async function saveSessionSummary(
       // Cleanup
       pendingObservations.delete(sessionID)
       sessionStartTimes.delete(sessionID)
+      firstCommandSent.delete(sessionID)
       log(`✅ Session ${reason}: ${sessionID} (${pending.length} pending observations)`)
       return true
     } else {
@@ -240,6 +312,7 @@ export async function createPlugin(context: PluginInput): Promise<Hooks> {
   return {
     // ========================================================================
     // Memory Context Injection (Session Start)
+    // Fires on first message to inject relevant memories
     // ========================================================================
     "experimental.chat.system.transform": async (_input, output) => {
       const memoryContext = await fetchMemoryContext(project)
@@ -260,7 +333,27 @@ Use claude-mem MCP tools to search past work:
     },
     
     // ========================================================================
+    // First Command Detection (Auto-Sync)
+    // Syncs context when user runs their first slash command
+    // ========================================================================
+    "command.execute.before": async (input, _output) => {
+      const { command, sessionID, arguments: args } = input
+      
+      // Track session start time
+      if (!sessionStartTimes.has(sessionID)) {
+        sessionStartTimes.set(sessionID, Date.now())
+      }
+      
+      // Only sync on first command per session
+      if (!firstCommandSent.has(sessionID)) {
+        log(`🚀 First command detected: /${command}`)
+        await saveFirstCommandSync(sessionID, command, args, project, directory)
+      }
+    },
+    
+    // ========================================================================
     // Tool Execution Observer
+    // Captures all tool calls for observation tracking
     // ========================================================================
     "tool.execute.after": async (input, output) => {
       const { tool, sessionID, args } = input
@@ -300,7 +393,28 @@ Use claude-mem MCP tools to search past work:
     },
     
     // ========================================================================
+    // Pre-Compaction Hook (Experimental)
+    // Fires BEFORE compaction starts - ideal timing for checkpoint
+    // ========================================================================
+    "experimental.session.compacting": async (input, output) => {
+      const { sessionID } = input
+      
+      log(`🔄 Session compacting: ${sessionID}`)
+      await saveCompactionCheckpoint(sessionID, project, directory)
+      
+      // Add context about what was checkpointed
+      const pending = pendingObservations.get(sessionID) || []
+      if (pending.length > 0) {
+        output.context.push(
+          `[claude-mem-auto-sync] Checkpointed ${pending.length} observations before compaction. ` +
+          `Use search() to retrieve relevant context.`
+        )
+      }
+    },
+    
+    // ========================================================================
     // Lifecycle Event Handler
+    // Handles session lifecycle events (created, idle, deleted, compacted)
     // ========================================================================
     "event": async ({ event }: { event: any }) => {
       const sessionID = event.properties?.id || event.properties?.sessionID
@@ -309,9 +423,9 @@ Use claude-mem MCP tools to search past work:
         return
       }
       
-      // COMPACTING: Save checkpoint before context is lost
+      // COMPACTED: Backup handler if experimental hook wasn't called
       if (event.type === "session.compacted") {
-        log(`🔄 Context compaction detected for session ${sessionID}`)
+        log(`🔄 Context compaction event for session ${sessionID}`)
         await saveCompactionCheckpoint(sessionID, project, directory)
         return
       }
@@ -319,7 +433,7 @@ Use claude-mem MCP tools to search past work:
       // SESSION ENDED: Save final summary
       if (event.type === "session.idle") {
         log(`🏁 Session ended: ${sessionID}`)
-        await saveSessionSummary(sessionID, project, directory, "ended")
+        await saveSessionSummary(sessionID, project, "ended")
         return
       }
       
@@ -327,6 +441,7 @@ Use claude-mem MCP tools to search past work:
       if (event.type === "session.deleted") {
         pendingObservations.delete(sessionID)
         sessionStartTimes.delete(sessionID)
+        firstCommandSent.delete(sessionID)
         log(`🗑️ Cleaned up session ${sessionID}`)
         return
       }
