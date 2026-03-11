@@ -1,0 +1,42 @@
+{
+  "name": "claude-mem-auto-sync",
+  "version": "1.0.0",
+  "description": "OpenCode plugin for claude-mem with automatic sync on compaction and session lifecycle events",
+  "type": "module",
+  "main": "dist/plugin.js",
+  "types": "dist/plugin.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "clean": "rm -rf dist"
+  },
+  "keywords": [
+    "opencode",
+    "claude-mem",
+    "memory",
+    "compaction",
+    "auto-sync",
+    "lifecycle-hooks"
+  ],
+  "author": "Caleb Rosario",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/calebrosario/claude-mem-auto-sync"
+  },
+  "peerDependencies": {
+    "@opencode-ai/plugin": ">=1.0.0"
+  },
+  "devDependencies": {
+    "@opencode-ai/plugin": "latest",
+    "typescript": "^5.0.0"
+  },
+  "opencode": {
+    "pluginType": "lifecycle",
+    "hooks": [
+      "event",
+      "experimental.chat.system.transform",
+      "tool.execute.after"
+    ]
+  }
+}
